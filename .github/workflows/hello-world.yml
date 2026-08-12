@@ -1,0 +1,23 @@
+name: Hello World CI
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  hello:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Create test script
+        run: |
+          echo "print('hello word')" > hello.py
+
+      - name: Run test script
+        run: python hello.py
