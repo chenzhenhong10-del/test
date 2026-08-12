@@ -1,0 +1,18 @@
+import requests
+import datetime
+
+def get_random_quote():
+    """从公开API获取一句随机名言"""
+    try:
+        response = requests.get("https://api.quotable.io/random")
+        response.raise_for_status()  # 检查请求是否成功
+        data = response.json()
+        return f"📝 今日金句: {data['content']} - {data['author']}"
+    except requests.exceptions.RequestException as e:
+        return f"❌ 获取名言失败: {e}"
+
+if __name__ == "__main__":
+    # 打印当前时间
+    print(f"⏰ 当前时间: {datetime.datetime.now()}")
+    # 获取并打印名言
+    print(get_random_quote())
