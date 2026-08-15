@@ -1,0 +1,364 @@
+
+# main.py
+import numpy as np
+import time
+import warnings
+import os
+import torch
+import concurrent.futures
+from scipy import stats
+
+from config import (
+    RANDOM_SEED_LIST, DEFAULT_DATA_PATH, ADJ_MATRIX_PATH, EXPERIMENT_PHASE,
+    PHASE1_DOWNSAMPLE_FACTOR, DEVICE, TUCKER_MAX_ITER, TUCKER_RANK1, TUCKER_RANK2,
+    TUCKER_N_RESTARTS, CP_MAX_ITER, CP_RANK, KNN_N_NEIGHBORS, RF_N_ESTIMATORS,
+    RF_MAX_ITER, SOFTIMPUTE_MAX_ITER, SOFTIMPUTE_RANK, MISSING_RATE_LIST, TIMEOUT_SECONDS,
+    VAE_EPOCHS, VAE_KL_WEIGHT, VAE_LAMBDA_SPARSE_MAX, VAE_SPARSE_WARMUP_FRAC,
+    VAE_ALPHA_GRAPH, VAE_BETA_TV, VAE_DELTA_HUBER, VAE_PHASE1_EPOCHS,
+    R2_TOLERANCE, MAX_ZERO_ROWS, BACKWARD_STEPS
+)
+from data_loader import (
+    load_pems_data, prepare_tensor_from_data, generate_missing_pattern,
+    downsample_time, load_adjacency_matrix
+)
+from models import (
+    StandardTucker2, StructuredSparseTuckerVAE, GraphGuidedElimination,
+    linear_interpolation, cp_decomposition, mean_filling, knn_imputation,
+    softimpute, random_forest_imputation, gru_imputation, gru_d_imputation,
+    _compute_gini
+)
+from metrics import calculate_metrics
+from visualization import visualize_all_figures_separately
+
+warnings.filterwarnings('ignore')
+
+
+def run_with_timeout(func, timeout_seconds):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(func)
+        try:
+            result = future.result(timeout=timeout_seconds)
+            return result, False
+        except concurrent.futures.TimeoutError:
+            return None, True
+
+
+def run_single_iteration(data_path, missing_rate, current_seed, adj_matrix):
+    """执行单次随机种子的完整实验"""
+    sensor_data, time_series = load_pems_data(data_path)
+    all_tensor = prepare_tensor_from_data(sensor_data, days=91, time_points_per_day=288)
+    tensor_down = downsample_time(all_tensor, PHASE1_DOWNSAMPLE_FACTOR)
+    tensor_missing, missing_mask = generate_missing_pattern(
+        tensor_down, missing_rate=missing_rate, block_ratio=0.5, random_seed=current_seed
+    )
+
+    results = {}
+    tensor_missing_torch = torch.tensor(tensor_missing, dtype=torch.float32, device=DEVICE)
+    mask_torch = ~torch.isnan(tensor_missing_torch)
+    tensor_observed = tensor_missing_torch.clone()
+    valid_data = tensor_missing_torch[mask_torch]
+    global_mean = torch.mean(valid_data).item()
+    global_std = torch.std(valid_data).item() + 1e-8
+
+    # ===================== 快速方法 =====================
+    # 1. Mean Filling
+    start = time.time()
+    tensor_res = mean_filling(tensor_missing.copy())
+    elapsed = time.time() - start
+    metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+    results['Mean Filling'] = {**metrics, 'Time(s)': elapsed}
+
+    # 2. Linear Interpolation
+    start = time.time()
+    tensor_res = linear_interpolation(tensor_missing.copy())
+    elapsed = time.time() - start
+    metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+    results['Linear Interpolation'] = {**metrics, 'Time(s)': elapsed}
+
+    # 3. SoftImpute
+    start = time.time()
+    tensor_res = softimpute(tensor_missing.copy(), rank=SOFTIMPUTE_RANK, max_iter=SOFTIMPUTE_MAX_ITER)
+    elapsed = time.time() - start
+    metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+    results['SoftImpute'] = {**metrics, 'Time(s)': elapsed}
+
+    # ===================== 慢速传统方法 =====================
+    # 4. KNN
+    start = time.time()
+    tensor_res, is_timeout = run_with_timeout(
+        lambda: knn_imputation(tensor_missing.copy(), n_neighbors=KNN_N_NEIGHBORS), TIMEOUT_SECONDS)
+    elapsed = time.time() - start
+    if is_timeout:
+        results['KNN Imputation'] = {'MAE': float('nan'), 'RMSE': float('nan'), 'R2': float('nan'), 'Time(s)': elapsed}
+    else:
+        metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+        results['KNN Imputation'] = {**metrics, 'Time(s)': elapsed}
+
+    # 5. Random Forest
+    start = time.time()
+    tensor_res, is_timeout = run_with_timeout(
+        lambda: random_forest_imputation(tensor_missing.copy(), n_estimators=RF_N_ESTIMATORS, max_iter=RF_MAX_ITER), TIMEOUT_SECONDS)
+    elapsed = time.time() - start
+    if is_timeout:
+        results['Random Forest'] = {'MAE': float('nan'), 'RMSE': float('nan'), 'R2': float('nan'), 'Time(s)': elapsed}
+    else:
+        metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+        results['Random Forest'] = {**metrics, 'Time(s)': elapsed}
+
+    # ===================== 深度学习基线 =====================
+    # 6. GRU
+    start = time.time()
+    tensor_res, is_timeout = run_with_timeout(
+        lambda: gru_imputation(tensor_missing.copy(), hidden_dim=64, epochs=30, device=DEVICE), TIMEOUT_SECONDS)
+    elapsed = time.time() - start
+    if is_timeout:
+        results['GRU'] = {'MAE': float('nan'), 'RMSE': float('nan'), 'R2': float('nan'), 'Time(s)': elapsed}
+    else:
+        metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+        results['GRU'] = {**metrics, 'Time(s)': elapsed}
+
+    # 7. GRU-D
+    start = time.time()
+    tensor_res, is_timeout = run_with_timeout(
+        lambda: gru_d_imputation(tensor_missing.copy(), hidden_dim=64, epochs=30, device=DEVICE), TIMEOUT_SECONDS)
+    elapsed = time.time() - start
+    if is_timeout:
+        results['GRU-D'] = {'MAE': float('nan'), 'RMSE': float('nan'), 'R2': float('nan'), 'Time(s)': elapsed}
+    else:
+        metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+        results['GRU-D'] = {**metrics, 'Time(s)': elapsed}
+
+    # ===================== 张量分解方法 =====================
+    # 8. CP Decomposition
+    start = time.time()
+    tensor_res = cp_decomposition(tensor_missing_torch, rank=CP_RANK, max_iter=CP_MAX_ITER,
+                                   random_seed=current_seed, device=DEVICE).cpu().numpy()
+    elapsed = time.time() - start
+    metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+    results['CP Decomposition'] = {**metrics, 'Time(s)': elapsed}
+
+    # 9. Standard Tucker-2 (带3次重启)
+    start = time.time()
+    model_tucker = StandardTucker2(rank1=TUCKER_RANK1, rank2=TUCKER_RANK2, max_iter=TUCKER_MAX_ITER,
+                                     tol=1e-4, random_seed=current_seed, device=DEVICE)
+    tensor_res, tucker_factors = model_tucker.fit_transform(tensor_missing_torch)
+    tensor_res = tensor_res.cpu().numpy()
+    elapsed = time.time() - start
+    metrics = calculate_metrics(tensor_down, tensor_res, missing_mask)
+    results['Standard Tucker-2'] = {**metrics, 'Time(s)': elapsed}
+
+    # ===================== Our Method: SparseTuckerVAE =====================
+    start = time.time()
+    n_roads, n_times, n_days = tensor_down.shape
+
+    # Stage 1: VAE Row-Scale Optimization
+    print(f"\n--- Our Method: SparseTuckerVAE (Tucker-2 + row_scale) ---")
+    vae_model = StructuredSparseTuckerVAE(
+        n_roads=n_roads, n_times=n_times, n_days=n_days,
+        rank1=TUCKER_RANK1, rank2=TUCKER_RANK2,
+        adj_matrix=adj_matrix,
+        alpha_graph=VAE_ALPHA_GRAPH, beta_tv=VAE_BETA_TV, delta_huber=VAE_DELTA_HUBER,
+        device=DEVICE,
+        kl_weight=VAE_KL_WEIGHT, lambda_sparse_max=VAE_LAMBDA_SPARSE_MAX,
+        sparse_warmup_frac=VAE_SPARSE_WARMUP_FRAC, total_epochs=VAE_EPOCHS
+    ).to(DEVICE)
+
+    # 从Tucker-2初始化
+    vae_model.init_from_tucker2(tucker_factors['U'], tucker_factors['V'], tucker_factors['G'])
+
+    # 归一化数据
+    tensor_norm = (tensor_missing_torch - global_mean) / global_std
+    tensor_norm_init = vae_model.initialize_tensor(tensor_norm)
+
+    optimizer = torch.optim.Adam(vae_model.parameters(), lr=1e-3)
+
+    print(f" [Stage 1] VAE Row-Scale Optimization ({VAE_EPOCHS} epochs)...")
+
+    # Phase 1: 只训练row_scale
+    vae_model.freeze_all_except_row_scale()
+    for epoch in range(VAE_PHASE1_EPOCHS):
+        vae_model.current_epoch = epoch
+        optimizer.zero_grad()
+        X_recon = vae_model()
+        loss, L_recon, L_sparse, L_KL = vae_model.loss_function(X_recon, tensor_norm_init, mask_torch)
+        loss.backward()
+        optimizer.step()
+        if (epoch + 1) % 50 == 0:
+            with torch.no_grad():
+                rmse = torch.sqrt(torch.mean((X_recon[mask_torch] - tensor_norm_init[mask_torch]) ** 2)).item()
+                rs_mean = vae_model.row_scale.mean().item()
+                rs_min = vae_model.row_scale.min().item()
+                sp_val = vae_model.get_sparse_features()['sparsity']
+            print(f" [P1] Epoch {epoch+1}/{VAE_PHASE1_EPOCHS}, Loss={loss.item():.6f}, RMSE={rmse:.4f}, "
+                  f"L_recon={L_recon.item():.6f}, L_sparse={L_sparse.item():.6f}, "
+                  f"λ={vae_model.lambda_sparse_current:.4f}, rs_mean={rs_mean:.4f}, rs_min={rs_min:.4f}, sparsity={sp_val:.3f}")
+
+    # Phase 2: 微调全部参数
+    vae_model.unfreeze_all()
+    for epoch in range(VAE_PHASE1_EPOCHS, VAE_EPOCHS):
+        vae_model.current_epoch = epoch
+        optimizer.zero_grad()
+        X_recon = vae_model()
+        loss, L_recon, L_sparse, L_KL = vae_model.loss_function(X_recon, tensor_norm_init, mask_torch)
+        loss.backward()
+        optimizer.step()
+        if (epoch + 1) % 50 == 0:
+            with torch.no_grad():
+                rmse = torch.sqrt(torch.mean((X_recon[mask_torch] - tensor_norm_init[mask_torch]) ** 2)).item()
+                rs_mean = vae_model.row_scale.mean().item()
+                rs_min = vae_model.row_scale.min().item()
+                sp_val = vae_model.get_sparse_features()['sparsity']
+            print(f" [P2] Epoch {epoch+1}/{VAE_EPOCHS}, Loss={loss.item():.6f}, RMSE={rmse:.4f}, "
+                  f"L_recon={L_recon.item():.6f}, L_sparse={L_sparse.item():.6f}, "
+                  f"λ={vae_model.lambda_sparse_current:.4f}, rs_mean={rs_mean:.4f}, rs_min={rs_min:.4f}, sparsity={sp_val:.3f}")
+
+    # VAE结果评估
+    with torch.no_grad():
+        X_vae = vae_model()
+        tensor_vae_np = X_vae.cpu().numpy() * global_std + global_mean
+        tensor_vae_np[~missing_mask] = tensor_down[~missing_mask]
+
+    vae_metrics = calculate_metrics(tensor_down, tensor_vae_np, missing_mask)
+    print(f" VAE Result: RMSE={vae_metrics['RMSE']:.3f}, R²={vae_metrics['R2']:.4f} "
+          f"(Baseline: {results['Standard Tucker-2']['RMSE']:.3f}, {results['Standard Tucker-2']['R2']:.4f})")
+
+    vae_features = vae_model.get_sparse_features()
+    gini_vae = _compute_gini(vae_features['importance_scores'])
+    print(f" VAE U stats: Gini={gini_vae:.3f}, Sparsity={vae_features['sparsity']:.3f}, "
+          f"row_scale: mean={vae_features['row_scale'].mean():.4f}, min={vae_features['row_scale'].min():.4f}")
+
+    # Stage 2: Graph-Guided Greedy Elimination
+    print(f" [Stage 2] Graph-Guided Greedy Elimination...")
+    elim_model = GraphGuidedElimination(
+        U=vae_model.mu_U.detach(), V=vae_model.mu_V.detach(), G=vae_model.G.detach(),
+        A_norm=vae_model.A_norm, adj_matrix=adj_matrix, device=DEVICE,
+        r2_tolerance=R2_TOLERANCE, max_zero=MAX_ZERO_ROWS, backward_steps=BACKWARD_STEPS
+    )
+    tensor_our_np, final_features = elim_model.run(
+        tensor_down, missing_mask, global_mean, global_std, mask_torch, tensor_observed
+    )
+
+    elapsed = time.time() - start
+    our_metrics = calculate_metrics(tensor_down, tensor_our_np, missing_mask)
+
+    # 与Tucker-2做paired t-test
+    tucker_r2 = results['Standard Tucker-2']['R2']
+    our_r2 = our_metrics['R2']
+
+    results['Our Method'] = {
+        **our_metrics, 'Time(s)': elapsed,
+        'RowSpars': final_features['sparsity'],
+        'Gini': final_features['gini'],
+        'Conc': final_features['concentration_ratio'],
+        'Crit': len(final_features['critical_indices'])
+    }
+
+    print(f"\n*** Final: RMSE={our_metrics['RMSE']:.3f}, R²={our_r2:.4f} "
+          f"(Baseline: {results['Standard Tucker-2']['RMSE']:.3f}, {results['Standard Tucker-2']['R2']:.4f}) ***")
+    print(f"*** Gini={final_features['gini']:.3f}, RowSparsity={final_features['sparsity']:.3f}, "
+          f"Top10%→{final_features['top_10_mass']*100:.1f}%, Bottom30%→{final_features['bottom_30_mass']*100:.1f}%, "
+          f"ConcRatio={final_features['concentration_ratio']:.2f} ***")
+
+    vis_data = {
+        'elim_model': elim_model,
+        'vae_model': vae_model,
+        'tensor_missing': tensor_missing,
+        'missing_mask': missing_mask,
+        'best_tensor': tensor_our_np,
+        'all_tensor': tensor_down,
+        'results_dict': results,
+        'final_features': final_features
+    }
+
+    return results, vis_data
+
+
+def run_single_missing_rate(data_path, missing_rate):
+    """对单个缺失率运行5次实验"""
+    all_run_results = []
+    vis_data = {}
+
+    # 加载邻接矩阵
+    sensor_data, _ = load_pems_data(data_path)
+    adj_matrix = load_adjacency_matrix(ADJ_MATRIX_PATH, sensor_data.shape[0], sensor_data)
+
+    for run_idx, seed in enumerate(RANDOM_SEED_LIST):
+        print(f"\n{'#' * 80}")
+        print(f"### RUN {run_idx + 1}/{len(RANDOM_SEED_LIST)} with RANDOM_SEED = {seed} ###")
+        print(f"{'#' * 80}")
+
+        results, vd = run_single_iteration(data_path, missing_rate, seed, adj_matrix)
+        all_run_results.append(results)
+
+        if run_idx == len(RANDOM_SEED_LIST) - 1:
+            vis_data = vd
+
+    # ===================== 汇总 =====================
+    print("\n" + "=" * 110)
+    print(f">>> SUMMARY FOR MISSING RATE = {missing_rate * 100:.0f}% <<<")
+    print("=" * 110)
+
+    methods = all_run_results[0].keys()
+    summary = {}
+    for method in methods:
+        mae_vals = [res[method]['MAE'] for res in all_run_results if not np.isnan(res[method].get('MAE', float('nan')))]
+        r2_vals = [res[method]['R2'] for res in all_run_results if not np.isnan(res[method].get('R2', float('nan')))]
+        rmse_vals = [res[method]['RMSE'] for res in all_run_results if not np.isnan(res[method].get('RMSE', float('nan')))]
+        time_vals = [res[method]['Time(s)'] for res in all_run_results]
+        row_spars = all_run_results[-1][method].get('RowSpars', 0.0)
+        conc = all_run_results[-1][method].get('Conc', 0.0)
+        crit = all_run_results[-1][method].get('Crit', 0)
+
+        summary[method] = {
+            'MAE_mean': np.mean(mae_vals) if mae_vals else float('nan'),
+            'MAE_std': np.std(mae_vals) if mae_vals else float('nan'),
+            'R2_mean': np.mean(r2_vals) if r2_vals else float('nan'),
+            'R2_std': np.std(r2_vals) if r2_vals else float('nan'),
+            'RMSE_mean': np.mean(rmse_vals) if rmse_vals else float('nan'),
+            'RMSE_std': np.std(rmse_vals) if rmse_vals else float('nan'),
+            'Time_mean': np.mean(time_vals),
+            'Sparsity': row_spars, 'Conc': conc, 'Crit': crit
+        }
+
+        print(f"{method:25s}: MAE={summary[method]['MAE_mean']:.3f}±{summary[method]['MAE_std']:.3f}, "
+              f"RMSE={summary[method]['RMSE_mean']:.3f}±{summary[method]['RMSE_std']:.3f}, "
+              f"R²={summary[method]['R2_mean']:.4f}±{summary[method]['R2_std']:.4f}, "
+              f"RowSpars={row_spars:.3f}, Conc={conc:.3f}, Crit={crit}, Time={summary[method]['Time_mean']:.2f}s")
+
+    # Paired t-test
+    our_r2 = [res['Our Method']['R2'] for res in all_run_results]
+    tucker_r2 = [res['Standard Tucker-2']['R2'] for res in all_run_results]
+    if len(our_r2) >= 2:
+        t_stat, p_val = stats.ttest_rel(our_r2, tucker_r2)
+        print(f"Paired t-test: R² t={t_stat:.3f} p={p_val:.4f}")
+
+    # 出图
+    print("\nGenerating figures...")
+    visualize_all_figures_separately(
+        vis_data['all_tensor'], vis_data['results_dict'],
+        vis_data['elim_model'], vis_data['vae_model'],
+        vis_data['tensor_missing'], vis_data['missing_mask'],
+        vis_data['final_features'],
+        results_tensors={'Our Method': vis_data['best_tensor']}
+    )
+
+    return summary
+
+
+if __name__ == "__main__":
+    if not os.path.exists(DEFAULT_DATA_PATH):
+        raise FileNotFoundError(f"Data file not found: {DEFAULT_DATA_PATH}")
+    print(f"Experiment phase: {EXPERIMENT_PHASE}")
+    print(f"Target missing rates: {MISSING_RATE_LIST}")
+    print(f"Timeout threshold: {TIMEOUT_SECONDS / 3600:.1f} hours")
+    print(f"Independent runs per setting: {len(RANDOM_SEED_LIST)}")
+
+    if EXPERIMENT_PHASE == 'phase1':
+        for rate in MISSING_RATE_LIST:
+            run_single_missing_rate(DEFAULT_DATA_PATH, rate)
+    else:
+        raise ValueError(f"Unknown phase: {EXPERIMENT_PHASE}")
+
+    print("\n" + "=" * 80)
+    print("All experiment phases completed successfully!")
+    print("=" * 80)
